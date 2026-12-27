@@ -1,9 +1,9 @@
-// Example Jenkins pipeline for the Rust security checker.
+// Jenkins pipeline for the Rust security checker.
 //
 // This is an additive example: the original shell-based Jenkinsfile is kept for reference.
-// Build with all optional integrations only if the agent has network access to the model and
-// notification endpoints. Otherwise use `--features notifications`, `--features laya`, or no
-// features at all.
+// The build is locked to Cargo.lock and enables all optional features. If the agent is offline,
+// cache or vendor the crates and the Laya checkpoint ahead of time; the audit only contacts
+// notification or model-server endpoints when those features are explicitly enabled at runtime.
 pipeline {
     agent any
 
@@ -60,6 +60,18 @@ pipeline {
                         echo "[+] $tool: $("$tool" --version)"
                     done
 
+                    if [ "$(id -u)" -ne 0 ]; then
+                        if ! command -v sudo >/dev/null 2>&1 || ! sudo -n true >/dev/null 2>&1; then
+                            echo "[-] Passwordless sudo (or running as root) is required for the host audit" >&2
+                            exit 1
+                        fi
+                    fi
+
+                    if ! command -v dpkg >/dev/null 2>&1; then
+                        echo "[-] dpkg is not installed; this pipeline needs Ubuntu or Debian" >&2
+                        exit 1
+                    fi
+
                     REQUIRED_PKGS="clamav clamav-freshclam debsums rkhunter chkrootkit iproute2"
                     MISSING_PKGS=""
                     for pkg in $REQUIRED_PKGS; do
@@ -78,10 +90,21 @@ pipeline {
                     if [ -n "$MISSING_PKGS" ] && [ "${INSTALL_DEPS:-false}" = "true" ]; then
                         echo "[*] Installing missing dependencies:$MISSING_PKGS"
                         sudo apt-get update -qq
+                        # shellcheck disable=SC2086
                         sudo env DEBIAN_FRONTEND=noninteractive \
-                            apt-get install -y --no-install-recommends $MISSING_PKGS
+                            apt-get install -y -qq \
+                            -o Dpkg::Options::=--force-confdef \
+                            -o Dpkg::Options::=--force-confold \
+                            $MISSING_PKGS
                     elif [ -n "$MISSING_PKGS" ]; then
                         echo "[!] Missing packages will be reported by the precheck stage; set INSTALL_DEPS=true to install them"
+                    fi
+
+                    if [ "${LAYA_ENABLED:-false}" = "true" ] && [ "${LAYA_API:-laya}" = "laya" ]; then
+                        LAYA_MODEL_PATH="${LAYA_MODEL:-models/laya-base}"
+                        if [ ! -f "$LAYA_MODEL_PATH/model.safetensors" ]; then
+                            echo "[!] $LAYA_MODEL_PATH/model.safetensors is missing; Laya will fall back to the heuristic"
+                        fi
                     fi
                 '''
             }
@@ -90,7 +113,8 @@ pipeline {
         stage('Build') {
             steps {
                 sh '''
-                    cargo build --release --all-features
+                    set -eu
+                    cargo build --locked --release --all-features
                 '''
             }
         }
@@ -98,6 +122,9 @@ pipeline {
         stage('Security Audit') {
             steps {
                 sh '''
+                    set -eu
+
+                    rm -rf -- reports
                     mkdir -p reports
                     # Lightweight stages (web, auth, hardening, aws) run concurrently by default
                     # with 2-4 workers. Use --parallel-jobs 1 for strictly sequential output.
@@ -105,8 +132,8 @@ pipeline {
                     if [ "${INSTALL_DEPS:-false}" = "true" ]; then
                         set -- "$@" --install-deps
                     fi
-                    if [ -f "$WORKSPACE/rs-security-checker.exceptions" ]; then
-                        set -- "$@" --exceptions-file "$WORKSPACE/rs-security-checker.exceptions"
+                    if [ -f "${WORKSPACE:-.}/rs-security-checker.exceptions" ]; then
+                        set -- "$@" --exceptions-file "${WORKSPACE:-.}/rs-security-checker.exceptions"
                     fi
                     if [ -n "${SLACK_WEBHOOK_URL:-}" ] || \
                        { [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; }; then
