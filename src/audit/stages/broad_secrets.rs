@@ -152,10 +152,14 @@ fn check_find(
         return;
     }
     if !output.success() {
-        report.note(format!(
-            "find failed: {}",
-            first_lines(&output.combined(), 1)
-        ));
+        report.finding(
+            Severity::Medium,
+            format!(
+                "find failed ({}): {}; secret discovery may be incomplete",
+                output.exit_description(),
+                first_lines(&output.combined(), 1)
+            ),
+        );
     }
 
     let (entries, truncated) = capped_lines(&output.stdout, limit);
@@ -403,14 +407,19 @@ mod tests {
     }
 
     #[test]
-    fn find_failure_is_noted() {
+    fn find_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         let root = temp_root(&dir);
         let roots = vec![root.clone()];
         let runner =
             FakeRunner::new(&["find"]).respond(&key_command(&roots), exit(1, "permission denied"));
         let report = run_with(&runner, &root);
-        assert!(report.notes.iter().any(|note| note.contains("find failed")));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("find failed"))
+        );
     }
 
     #[test]

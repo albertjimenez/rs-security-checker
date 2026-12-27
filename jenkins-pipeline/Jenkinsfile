@@ -2,7 +2,7 @@ pipeline {
     agent any
 
     options {
-        timeout(time: 30, unit: 'MINUTES')
+        timeout(time: 90, unit: 'MINUTES')
         disableConcurrentBuilds()
     }
 
@@ -11,6 +11,11 @@ pipeline {
             name: 'INSTALL_DEPS',
             defaultValue: false,
             description: 'Install missing Debian/Ubuntu audit packages with apt-get (requires sudo).'
+        )
+        booleanParam(
+            name: 'SLACK_NOTIFY',
+            defaultValue: true,
+            description: 'Send a Slack message with the stage results when the audit needs attention. Requires SLACK_WEBHOOK_URL; ignored otherwise.'
         )
     }
 
@@ -1177,6 +1182,157 @@ pipeline {
             post {
                 always {
                     archiveArtifacts artifacts: 'secrets-report.txt', allowEmptyArchive: true
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                // SLACK_NOTIFY gates delivery; a webhook must be configured to send at all.
+                // The message lists the stage results and is only sent when the audit needs
+                // attention (a failed/missing stage, or a finding at/above NOTIFY_ON).
+                if (params.SLACK_NOTIFY && env.SLACK_WEBHOOK_URL) {
+                    withEnv(["AUDIT_BUILD_RESULT=${currentBuild.currentResult}"]) {
+                        sh '''
+                            # Best-effort Slack notification. This runs after the audit and must
+                            # never fail the build, so it deliberately avoids `set -e`/`set -u`
+                            # and always exits 0.
+
+                            webhook="${SLACK_WEBHOOK_URL:-}"
+                            if [ -z "$webhook" ]; then
+                                echo "[!] SLACK_WEBHOOK_URL is not set; skipping Slack notification"
+                                exit 0
+                            fi
+
+                            notify_on="${NOTIFY_ON:-high}"
+                            build_result="${AUDIT_BUILD_RESULT:-UNKNOWN}"
+                            host="$(uname -n 2>/dev/null || echo host)"
+                            host="$(printf '%s' "$host" | tr -cd 'A-Za-z0-9._-')"
+                            build_number="${BUILD_NUMBER:-?}"
+                            msg_file="slack-message.txt"
+                            payload_file="slack-payload.json"
+                            attention=0
+                            missing=0
+                            flagged=0
+
+                            severity_rank() {
+                                case "$1" in
+                                    info) echo 0 ;;
+                                    low) echo 1 ;;
+                                    medium) echo 2 ;;
+                                    high) echo 3 ;;
+                                    critical) echo 4 ;;
+                                    *) echo 0 ;;
+                                esac
+                            }
+
+                            threshold="$(severity_rank "$notify_on")"
+
+                            : > "$msg_file"
+                            {
+                                printf '[Security Audit] %s - Jenkins build #%s\n' "$host" "$build_number"
+                                printf 'Build result: %s\n' "$build_result"
+                                printf 'Notify threshold: %s\n' "$notify_on"
+                                printf 'Stage results:\n'
+                            } >> "$msg_file"
+
+                            for report in docker-audit-report.txt clamav-report.txt debsums-report.txt rootkit-report.txt persistence-report.txt network-updates-report.txt web-logs-report.txt auth-logs-report.txt hardening-report.txt aws-report.txt ca-trust-report.txt process-forensics-report.txt mount-mac-report.txt secrets-report.txt; do
+                                case "$report" in
+                                    docker-audit-report.txt) stage="Docker Security Audit" ;;
+                                    clamav-report.txt) stage="ClamAV Scan" ;;
+                                    debsums-report.txt) stage="Debsums Integrity" ;;
+                                    rootkit-report.txt) stage="Rootkit Audits" ;;
+                                    persistence-report.txt) stage="Persistence & Account Audit" ;;
+                                    network-updates-report.txt) stage="Network Sockets & Pending Patches" ;;
+                                    web-logs-report.txt) stage="Web Server Logs" ;;
+                                    auth-logs-report.txt) stage="Authentication Logs" ;;
+                                    hardening-report.txt) stage="Host Hardening" ;;
+                                    aws-report.txt) stage="AWS Host & Metadata" ;;
+                                    ca-trust-report.txt) stage="CA Trust & eMudhra Audit" ;;
+                                    process-forensics-report.txt) stage="Process Forensics" ;;
+                                    mount-mac-report.txt) stage="Mount & MAC Audit" ;;
+                                    secrets-report.txt) stage="Broad Secret Discovery" ;;
+                                    *) stage="$report" ;;
+                                esac
+
+                                if [ ! -f "$report" ]; then
+                                    printf '  - %s: MISSING (stage did not complete)\n' "$stage" >> "$msg_file"
+                                    missing=$((missing + 1))
+                                    attention=1
+                                    continue
+                                fi
+
+                                critical=$(grep -Fc '[-] [CRITICAL]' "$report" || true)
+                                high=$(grep -Fc '[-] [HIGH]' "$report" || true)
+                                medium=$(grep -Fc '[-] [MEDIUM]' "$report" || true)
+                                low=$(grep -Fc '[-] [LOW]' "$report" || true)
+                                total=$((critical + high + medium + low))
+
+                                if [ "$critical" -gt 0 ]; then
+                                    max="critical"
+                                elif [ "$high" -gt 0 ]; then
+                                    max="high"
+                                elif [ "$medium" -gt 0 ]; then
+                                    max="medium"
+                                elif [ "$low" -gt 0 ]; then
+                                    max="low"
+                                else
+                                    max="clean"
+                                fi
+
+                                max_rank=$(severity_rank "$max")
+                                if [ "$max_rank" -ge "$threshold" ]; then
+                                    attention=1
+                                    flagged=$((flagged + 1))
+                                fi
+
+                                if [ "$max" = "clean" ]; then
+                                    printf '  - %s: clean\n' "$stage" >> "$msg_file"
+                                else
+                                    printf '  - %s: %s, %s finding(s)\n' "$stage" "$max" "$total" >> "$msg_file"
+                                fi
+                            done
+
+                            if [ "$build_result" != "SUCCESS" ]; then
+                                attention=1
+                            fi
+
+                            if [ "$attention" -ne 1 ]; then
+                                echo "[+] Audit needs no attention; Slack notification skipped"
+                                rm -f "$msg_file" "$payload_file"
+                                exit 0
+                            fi
+
+                            {
+                                printf 'Attention: yes'
+                                if [ "$flagged" -gt 0 ]; then
+                                    printf ' (%s stage(s) reached %s or higher)' "$flagged" "$notify_on"
+                                fi
+                                if [ "$missing" -gt 0 ]; then
+                                    printf ' (%s report(s) missing)' "$missing"
+                                fi
+                                if [ "$build_result" != "SUCCESS" ]; then
+                                    printf ' (build result %s)' "$build_result"
+                                fi
+                                printf '\n'
+                            } >> "$msg_file"
+
+                            # Encode each line for JSON with an escaped newline. The message only
+                            # contains controlled text (stage names, counts, hostname), so no
+                            # other escaping is needed.
+                            text=$(awk 'BEGIN{ORS=""} {printf "%s\\\\n", $0}' "$msg_file")
+                            printf '{"text": "%s"}' "$text" > "$payload_file"
+                            if curl -sf -X POST -H 'Content-type: application/json' --data-binary @"$payload_file" "$webhook"; then
+                                echo "[+] Slack notification sent"
+                            else
+                                echo "[!] Slack notification failed (webhook error)" >&2
+                            fi
+                            rm -f "$msg_file" "$payload_file"
+                            exit 0
+                        '''
+                    }
                 }
             }
         }

@@ -53,6 +53,27 @@ pub fn build(summary: &AuditSummary) -> Message {
         "Stages: {} total, {warnings} warning(s), {failed} failed, {skipped} skipped",
         summary.stages.len()
     );
+    if summary.stages.is_empty() {
+        body.push_str("Stage results: none\n");
+    } else {
+        body.push_str("Stage results:\n");
+        for stage in &summary.stages {
+            let status = match stage.status {
+                StageStatus::Passed => "PASS",
+                StageStatus::Warnings => "WARN",
+                StageStatus::Failed => "FAIL",
+                StageStatus::Skipped => "SKIP",
+                StageStatus::TimedOut => "TIMEOUT",
+            };
+            let _ = writeln!(
+                body,
+                "  - [{status}] {}: {}, {} finding(s)",
+                stage.title,
+                stage.highest_severity(),
+                stage.finding_count(),
+            );
+        }
+    }
     let _ = writeln!(
         body,
         "Decision: {} via {} ({})",
@@ -146,6 +167,22 @@ mod tests {
                 .body
                 .contains("Stages: 3 total, 1 warning(s), 1 failed, 1 skipped")
         );
+        assert!(message.body.contains("Stage results:"));
+        assert!(
+            message
+                .body
+                .contains("  - [WARN] Docker Security Audit: high, 1 finding(s)")
+        );
+        assert!(
+            message
+                .body
+                .contains("  - [FAIL] Docker Security Audit: info, 0 finding(s)")
+        );
+        assert!(
+            message
+                .body
+                .contains("  - [SKIP] Docker Security Audit: info, 0 finding(s)")
+        );
         assert!(
             message
                 .body
@@ -165,6 +202,7 @@ mod tests {
         assert!(message.body.contains("Top findings: none"));
         assert!(message.body.contains("Findings: 0"));
         assert!(message.body.contains("Stages: 0 total"));
+        assert!(message.body.contains("Stage results: none"));
     }
 
     #[test]

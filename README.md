@@ -361,7 +361,11 @@ wired through the environment.
 
 The shell-based [`jenkins-pipeline/Jenkinsfile`](jenkins-pipeline/Jenkinsfile) is kept as a
 reference implementation with the same stages, artifact names and `INSTALL_DEPS` parameter; both
-implementations apply the same audit checks.
+implementations apply the same audit checks. It carries its own `SLACK_NOTIFY` boolean parameter
+(enabled by default): a post-build step reads the archived stage reports and sends the per-stage
+results to `SLACK_WEBHOOK_URL` only when the audit needs attention — a stage failed or its report
+is missing, or a finding reaches the `NOTIFY_ON` threshold (default `high`). The Rust pipeline
+delivers Slack and Telegram messages through the binary's `--notify` flag instead.
 
 ## Development
 

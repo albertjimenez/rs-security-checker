@@ -132,6 +132,11 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &HardeningPaths) -> StageReport
         let output = ctx.run(Cmd::new("sysctl").arg("-a"));
         if output.success() {
             merge_sysctl(&mut sysctl, &output.stdout);
+        } else {
+            report.note(format!(
+                "sysctl -a failed ({}); only the configuration files were audited",
+                output.exit_description()
+            ));
         }
     }
     check_sysctl(&sysctl, &mut report);

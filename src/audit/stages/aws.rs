@@ -575,7 +575,14 @@ fn check_services(ctx: &StageContext<'_>, ecs_config: &Path, report: &mut StageR
                 );
             }
         } else {
-            report.note("timedatectl could not report clock synchronization state");
+            report.push_block("", "Skipped: timedatectl could not report clock state.");
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "timedatectl could not report clock synchronization state ({}); the check was not completed",
+                    sync.exit_description()
+                ),
+            );
         }
     } else {
         report.push_block("", "Skipped: timedatectl command not found.");
@@ -611,6 +618,13 @@ fn unit_status(
         return UnitStatus::Unknown;
     }
     if !output.success() {
+        report.finding(
+            Severity::Medium,
+            format!(
+                "systemctl show {unit} failed ({}); the unit state is unknown",
+                output.exit_description()
+            ),
+        );
         return UnitStatus::Unknown;
     }
 

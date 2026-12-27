@@ -90,6 +90,16 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &ProcessPaths) -> StageReport {
             timed_out = true;
             report.push_block(&sockets.combined(), "(no output)");
             report.finding(Severity::Medium, "network socket enumeration timed out");
+        } else if !sockets.success() {
+            report.push_block("", "Skipped: ss failed; unlinked listeners are unknown.");
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "ss -tulpn failed ({}): {}",
+                    sockets.exit_description(),
+                    first_lines(&sockets.combined(), 1)
+                ),
+            );
         } else {
             let unlinked = deleted_socket_lines(&sockets.stdout);
             if unlinked.is_empty() {
@@ -104,12 +114,6 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &ProcessPaths) -> StageReport {
                     ),
                 );
             }
-            if !sockets.success() {
-                report.note(format!(
-                    "ss -tulpn failed: {}",
-                    first_lines(&sockets.combined(), 1)
-                ));
-            }
         }
     } else {
         report.push_block("", "Skipped: ss command not found.");
@@ -123,15 +127,22 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &ProcessPaths) -> StageReport {
         if processes.timed_out {
             timed_out = true;
             report.finding(Severity::Medium, "process resource listing timed out");
+        } else if !processes.success() {
+            report.push_block(
+                "",
+                "Skipped: ps failed; CPU/memory outliers were not listed.",
+            );
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "ps failed ({}): {}",
+                    processes.exit_description(),
+                    first_lines(&processes.combined(), 1)
+                ),
+            );
         } else {
             let top = top_processes(&processes.stdout);
             report.push_block(&top, "(no output)");
-            if !processes.success() {
-                report.note(format!(
-                    "ps failed: {}",
-                    first_lines(&processes.combined(), 1)
-                ));
-            }
         }
     } else {
         report.push_block("", "Skipped: ps command not found.");
@@ -194,7 +205,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::audit::test_support::{FakeRunner, ok, stage_context, timed_out};
+    use crate::audit::test_support::{FakeRunner, exit, ok, stage_context, timed_out};
     use crate::config::test_config;
 
     const SS: &str = "ss -tulpn";
@@ -328,6 +339,34 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.message.contains("resource listing timed out"))
+        );
+    }
+
+    #[test]
+    fn socket_failure_is_reported_as_a_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = proc_dir(&dir);
+        let runner = FakeRunner::new(&["ss"]).respond(SS, exit(1, "netlink unavailable"));
+        let report = run_with(&runner, &proc_root);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("ss -tulpn failed"))
+        );
+    }
+
+    #[test]
+    fn ps_failure_is_reported_as_a_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = proc_dir(&dir);
+        let runner = FakeRunner::new(&["ps"]).respond(PS, exit(1, "ps: invalid option"));
+        let report = run_with(&runner, &proc_root);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("ps failed"))
         );
     }
 
