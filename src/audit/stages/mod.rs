@@ -5,6 +5,7 @@ pub mod aws;
 pub mod broad_secrets;
 pub mod ca_trust;
 pub mod clamav;
+pub mod debsecan;
 pub mod debsums;
 pub mod docker;
 pub mod hardening;

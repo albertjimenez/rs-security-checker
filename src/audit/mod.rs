@@ -53,6 +53,7 @@ pub fn execute(stage: StageId, ctx: &StageContext<'_>) -> StageReport {
             StageId::Docker => stages::docker::run(ctx),
             StageId::Clamav => stages::clamav::run(ctx),
             StageId::Debsums => stages::debsums::run(ctx),
+            StageId::Debsecan => stages::debsecan::run(ctx),
             StageId::Rootkit => stages::rootkit::run(ctx),
             StageId::Persistence => stages::persistence::run(ctx),
             StageId::Network => stages::network::run(ctx),
