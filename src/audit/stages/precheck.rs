@@ -4,10 +4,11 @@ use crate::audit::{StageContext, first_lines};
 use crate::exec::Cmd;
 use crate::report::{Severity, StageId, StageReport, StageStatus};
 
-pub const REQUIRED_PACKAGES: [&str; 6] = [
+pub const REQUIRED_PACKAGES: [&str; 7] = [
     "clamav",
     "clamav-freshclam",
     "debsums",
+    "debsecan",
     "rkhunter",
     "chkrootkit",
     "iproute2",

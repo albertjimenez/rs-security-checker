@@ -95,6 +95,7 @@ pub enum StageId {
     Docker,
     Clamav,
     Debsums,
+    Debsecan,
     Rootkit,
     Persistence,
     Network,
@@ -109,11 +110,12 @@ pub enum StageId {
 }
 
 impl StageId {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Precheck,
         Self::Docker,
         Self::Clamav,
         Self::Debsums,
+        Self::Debsecan,
         Self::Rootkit,
         Self::Persistence,
         Self::Network,
@@ -133,6 +135,7 @@ impl StageId {
             Self::Docker => "Docker Security Audit",
             Self::Clamav => "ClamAV Scan",
             Self::Debsums => "Debsums Integrity",
+            Self::Debsecan => "debsecan CVE Scan",
             Self::Rootkit => "Rootkit Audits",
             Self::Persistence => "Persistence & Account Audit",
             Self::Network => "Network Sockets & Pending Patches",
@@ -154,6 +157,7 @@ impl StageId {
             Self::Docker => "docker",
             Self::Clamav => "clamav",
             Self::Debsums => "debsums",
+            Self::Debsecan => "debsecan",
             Self::Rootkit => "rootkit",
             Self::Persistence => "persistence",
             Self::Network => "network",
@@ -175,6 +179,7 @@ impl StageId {
             Self::Docker => Some("docker-audit-report.txt"),
             Self::Clamav => Some("clamav-report.txt"),
             Self::Debsums => Some("debsums-report.txt"),
+            Self::Debsecan => Some("debsecan-report.txt"),
             Self::Rootkit => Some("rootkit-report.txt"),
             Self::Persistence => Some("persistence-report.txt"),
             Self::Network => Some("network-updates-report.txt"),
@@ -711,6 +716,7 @@ mod tests {
         assert_eq!(StageId::Docker.artifact(), Some("docker-audit-report.txt"));
         assert_eq!(StageId::Clamav.artifact(), Some("clamav-report.txt"));
         assert_eq!(StageId::Debsums.artifact(), Some("debsums-report.txt"));
+        assert_eq!(StageId::Debsecan.artifact(), Some("debsecan-report.txt"));
         assert_eq!(StageId::Rootkit.artifact(), Some("rootkit-report.txt"));
         assert_eq!(
             StageId::Persistence.artifact(),

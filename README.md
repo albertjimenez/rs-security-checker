@@ -4,8 +4,8 @@ A safe Rust port of the Debian security-audit pipeline in
 [`jenkins-pipeline/Jenkinsfile`](jenkins-pipeline/Jenkinsfile) and
 [`debian-scripts/main.sh`](debian-scripts/main.sh).
 
-The binary runs all fifteen stages below and writes the same report artifacts as the shell and
-Jenkins pipelines. The eight host-coverage stages are:
+The binary runs all sixteen stages below and writes the same report artifacts as the shell and
+Jenkins pipelines. The nine host-coverage stages are:
 
 - **Web server logs** — nginx / Apache / Caddy access, error and JSON logs.
 - **Authentication logs** — SSH, PAM, break-in markers and sudo denials.
@@ -21,6 +21,8 @@ Jenkins pipelines. The eight host-coverage stages are:
   AppArmor or SELinux enforcement.
 - **Broad secret discovery** — orphaned private keys, `.env` files and plaintext
   `.git-credentials` under home, web and opt roots.
+- **debsecan CVE scan** — known Debian CVEs affecting the installed package set, with available
+  fixed versions when `debsecan` reports them.
 
 It also offers two optional integrations:
 
@@ -86,6 +88,7 @@ Run `rs-security-checker --list-stages` to see the stage names accepted by `--on
 | Docker Security Audit             | `docker`            | `docker ps`, `docker inspect`                                                                                                                                    | `docker-audit-report.txt`      |
 | ClamAV Scan                       | `clamav`            | `freshclam`, `clamscan`                                                                                                                                          | `clamav-report.txt`            |
 | Debsums Integrity                 | `debsums`           | `debsums -cs`                                                                                                                                                    | `debsums-report.txt`           |
+| debsecan CVE Scan                 | `debsecan`          | `debsecan --format detail`                                                                                                                                       | `debsecan-report.txt`          |
 | Rootkit Audits                    | `rootkit`           | `chkrootkit -q`, `rkhunter`                                                                                                                                      | `rootkit-report.txt`           |
 | Persistence & Account Audit       | `persistence`       | `/etc/passwd`, crontabs, `authorized_keys`, `systemctl`                                                                                                          | `persistence-report.txt`       |
 | Network Sockets & Pending Patches | `network`           | `ss`, `apt-get update`, `apt-get --just-print upgrade`                                                                                                           | `network-updates-report.txt`   |
@@ -123,7 +126,10 @@ or column-format assumptions. The broad secret discovery stage skips roots that 
 caps the number of paths written to the report.
 
 The network stage recognizes Debian and Ubuntu security pockets, including Ubuntu ESM/ESM-Apps
-updates.
+updates. The debsecan stage parses `debsecan --format detail` blocks into one high-severity finding
+per affected CVE/package pair (debsecan does not provide severity ratings) and includes the
+reported fixed version when available; missing `debsecan` skips the stage with a low-severity
+finding.
 
 Log stages read only a bounded tail (4 MiB per file by default) so production logs cannot exhaust
 memory. Compressed rotated logs are skipped and the partial first line of a tail is discarded.
@@ -134,8 +140,8 @@ The tool also writes `audit-summary.json` and `audit-summary.md` next to the art
 
 The lightweight analysis stages (`web`, `auth`, `hardening`, `aws`) run concurrently with a small
 bounded worker pool. `--parallel-jobs` controls the limit: `0` (default) selects 2–4 workers based
-on the host, and `1` disables concurrency. Heavy stages (ClamAV, rootkit, debsums, Docker, network
-package operations and precheck) remain serial and act as barriers.
+on the host, and `1` disables concurrency. Heavy stages (ClamAV, debsecan, rootkit, debsums, Docker,
+network package operations and precheck) remain serial and act as barriers.
 
 Reports are collected and written in the original stage order, so `audit-summary.json`, the
 Markdown summary and the artifacts stay deterministic. `--fail-fast` stops after the current
@@ -182,8 +188,9 @@ The original pipeline embeds shell snippets. The Rust port does not invoke a she
 - Slack/Telegram secrets are read from environment variables by preference and are redacted from
   error messages.
 
-The audit is read-only apart from two intentional operations: `freshclam` signature updates (part
-of the ClamAV stage) and `apt-get install` when `--install-deps` is explicitly passed.
+The audit is read-only apart from intentional tool maintenance: `freshclam` signature updates (part
+of the ClamAV stage), `debsecan` vulnerability database refreshes, and `apt-get install` when
+`--install-deps` is explicitly passed.
 
 ## Configuration
 
@@ -310,9 +317,9 @@ flowchart LR
 
     subgraph stages ["Audit stages"]
         S1["precheck"] --> S2["docker"] --> S3["clamav"] --> S4["debsums"]
-        S4 --> S5["rootkit"] --> S6["persistence"] --> S7["network"] --> S8["web"]
-        S8 --> S9["auth"] --> S10["hardening"] --> S11["aws"]
-      S11 --> S12["ca-trust"] --> S13["process-forensics"] --> S14["mount-mac"] --> S15["broad-secrets"]
+        S4 --> S5["debsecan"] --> S6["rootkit"] --> S7["persistence"] --> S8["network"] --> S9["web"]
+        S9 --> S10["auth"] --> S11["hardening"] --> S12["aws"]
+      S12 --> S13["ca-trust"] --> S14["process-forensics"] --> S15["mount-mac"] --> S16["broad-secrets"]
     end
 
     RUN --> stages
@@ -342,7 +349,7 @@ The pipeline targets Ubuntu and Debian. The precheck stage uses `dpkg`, the netw
 Debian paths. Ubuntu ESM and ESM-Apps security updates are included in the pending-patch report.
 
 Jenkins agents should run as root or have passwordless sudo, provide `cargo`/`rustc`, `curl`, and
-the audit packages (`clamav`, `clamav-freshclam`, `debsums`, `rkhunter`, `chkrootkit`, `iproute2`).
+the audit packages (`clamav`, `clamav-freshclam`, `debsums`, `debsecan`, `rkhunter`, `chkrootkit`, `iproute2`).
 Both pipelines check that the agent is Ubuntu or Debian, verify sudo access, warn when `curl` is
 missing, and install missing audit packages only when the `INSTALL_DEPS` boolean parameter is
 enabled (false by default). `Jenkinsfile.rust` also verifies the Rust toolchain and warns when the
@@ -363,9 +370,9 @@ The shell-based [`jenkins-pipeline/Jenkinsfile`](jenkins-pipeline/Jenkinsfile) i
 reference implementation with the same stages, artifact names and `INSTALL_DEPS` parameter; both
 implementations apply the same audit checks. It carries its own `SLACK_NOTIFY` boolean parameter
 (enabled by default): a post-build step reads the archived stage reports and sends the per-stage
-results to `SLACK_WEBHOOK_URL` only when the audit needs attention — a stage failed or its report
-is missing, or a finding reaches the `NOTIFY_ON` threshold (default `high`). The Rust pipeline
-delivers Slack and Telegram messages through the binary's `--notify` flag instead.
+results to the `SLACK_WEBHOOK_URL` Jenkins credential only when the audit needs attention — a stage
+failed or its report is missing, or a finding reaches the `NOTIFY_ON` threshold (default `high`).
+The Rust pipeline delivers Slack and Telegram messages through the binary's `--notify` flag instead.
 
 ## Development
 

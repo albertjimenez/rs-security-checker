@@ -72,7 +72,7 @@ pipeline {
                         exit 1
                     fi
 
-                    REQUIRED_PKGS="clamav clamav-freshclam debsums rkhunter chkrootkit iproute2"
+                    REQUIRED_PKGS="clamav clamav-freshclam debsums debsecan rkhunter chkrootkit iproute2"
                     MISSING_PKGS=""
                     for pkg in $REQUIRED_PKGS; do
                         if dpkg -s "$pkg" >/dev/null 2>&1; then
