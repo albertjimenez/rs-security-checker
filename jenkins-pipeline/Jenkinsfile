@@ -2,15 +2,59 @@ pipeline {
     agent any
 
     options {
-        timeout(time: 30, unit: 'MINUTES')
+        timeout(time: 90, unit: 'MINUTES')
         disableConcurrentBuilds()
+    }
+
+    parameters {
+        booleanParam(
+            name: 'INSTALL_DEPS',
+            defaultValue: false,
+            description: 'Install missing Debian/Ubuntu audit packages with apt-get (requires sudo).'
+        )
+        booleanParam(
+            name: 'SLACK_NOTIFY',
+            defaultValue: true,
+            description: 'Send a Slack message with the stage results when the audit needs attention. Requires SLACK_WEBHOOK_URL; ignored otherwise.'
+        )
     }
 
     stages {
         stage('Precheck & Dependencies') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Checking required audit tools..."
+                    rm -f -- ./*-report.txt
+
+                    if [ ! -r /etc/os-release ]; then
+                        echo "[-] /etc/os-release is missing; this pipeline needs Ubuntu or Debian" >&2
+                        exit 1
+                    fi
+                    # shellcheck disable=SC1091
+                    . /etc/os-release
+                    case "${ID:-}" in
+                        ubuntu|debian)
+                            echo "[+] Detected ${PRETTY_NAME:-${ID:-unknown}}"
+                            ;;
+                        *)
+                            echo "[-] Unsupported agent OS: ${PRETTY_NAME:-unknown}; expected Ubuntu or Debian" >&2
+                            exit 1
+                            ;;
+                    esac
+
+                    if ! command -v dpkg >/dev/null 2>&1; then
+                        echo "[-] dpkg is not installed; this pipeline needs Ubuntu or Debian" >&2
+                        exit 1
+                    fi
+
+                    if [ "$(id -u)" -ne 0 ]; then
+                        if ! command -v sudo >/dev/null 2>&1 || ! sudo -n true >/dev/null 2>&1; then
+                            echo "[-] Passwordless sudo (or running as root) is required for the host audit" >&2
+                            exit 1
+                        fi
+                    fi
 
                     REQUIRED_PKGS="clamav clamav-freshclam debsums rkhunter chkrootkit iproute2"
                     MISSING_PKGS=""
@@ -25,13 +69,18 @@ pipeline {
                     done
 
                     if [ -n "$MISSING_PKGS" ]; then
-                        echo "Installing missing dependencies:$MISSING_PKGS"
-                        sudo apt-get update -qq
-                        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-                            -o Dpkg::Options::="--force-confdef" \
-                            -o Dpkg::Options::="--force-confold" \
-                            $MISSING_PKGS
-                        echo "Dependencies successfully installed."
+                        if [ "${INSTALL_DEPS:-false}" = "true" ]; then
+                            echo "Installing missing dependencies:$MISSING_PKGS"
+                            sudo apt-get update -qq
+                            # shellcheck disable=SC2086
+                            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                                -o Dpkg::Options::=--force-confdef \
+                                -o Dpkg::Options::=--force-confold \
+                                $MISSING_PKGS
+                            echo "Dependencies successfully installed."
+                        else
+                            echo "[!] Missing packages will be reported by the precheck stage; set INSTALL_DEPS=true to install them"
+                        fi
                     else
                         echo "All required audit utilities are already present."
                     fi
@@ -41,6 +90,8 @@ pipeline {
         stage('Docker Security Audit') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Checking container privilege levels and socket mounts..."
                     if ! command -v docker >/dev/null 2>&1; then
                         {
@@ -60,7 +111,7 @@ pipeline {
                         {
                             echo "=== DOCKER SOCKET MOUNT CHECK ==="
                             sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect \
-                                --format '{{.Name}}: {{range .Mounts}}{{if or (eq .Source "/var/run/docker.sock") (eq .Source "/run/docker.sock")}}MOUNTED_DOCKER_SOCK({{.Source}}){{end}}{{end}}' 2>/dev/null \
+                                --format '{{.Name}}: {{range .Mounts}}{{if or (eq .Source "/var/run/docker.sock") (eq .Source "/run/docker.sock") (eq .Destination "/var/run/docker.sock") (eq .Destination "/run/docker.sock")}}MOUNTED_DOCKER_SOCK({{.Source}} -> {{.Destination}}){{end}}{{end}}' 2>/dev/null \
                                 | grep 'MOUNTED_DOCKER_SOCK' || echo "No containers mount docker.sock."
 
                             echo "=== PRIVILEGED CONTAINER CHECK ==="
@@ -82,13 +133,34 @@ pipeline {
         stage('ClamAV Scan') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Starting ClamAV signature update and targeted scan..."
                     if ! command -v clamscan >/dev/null 2>&1; then
                         echo "Skipped: clamscan command not found." > clamav-report.txt
                     else
-                        sudo freshclam --quiet || true
-                        sudo clamscan -r --infected --suppress-ok-results \
-                            /tmp /var/tmp /dev/shm > clamav-report.txt 2>&1 || true
+                        if command -v freshclam >/dev/null 2>&1; then
+                            if ! sudo freshclam --quiet; then
+                                echo "[!] freshclam failed; scanning with the existing signature database"
+                            fi
+                        else
+                            echo "[!] freshclam command not found; using the existing signature database"
+                        fi
+
+                        SCAN_ROOTS=""
+                        for path in /var/lib/docker/volumes /tmp /var/tmp /dev/shm; do
+                            if [ -e "$path" ]; then
+                                SCAN_ROOTS="$SCAN_ROOTS $path"
+                            fi
+                        done
+
+                        if [ -n "$SCAN_ROOTS" ]; then
+                            # shellcheck disable=SC2086
+                            { sudo clamscan -r --infected --suppress-ok-results $SCAN_ROOTS || true; } \
+                                > clamav-report.txt 2>&1
+                        else
+                            echo "Skipped: none of the configured scan paths exist." > clamav-report.txt
+                        fi
                     fi
                     cat clamav-report.txt
                 '''
@@ -103,9 +175,11 @@ pipeline {
         stage('Debsums Integrity') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Checking package file checksums..."
                     if command -v debsums >/dev/null 2>&1; then
-                        sudo debsums -cs > debsums-report.txt 2>&1 || true
+                        { sudo debsums -cs || true; } > debsums-report.txt 2>&1
                     else
                         echo "Skipped: debsums command not found." > debsums-report.txt
                     fi
@@ -122,6 +196,8 @@ pipeline {
         stage('Rootkit Audits') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Running chkrootkit and rkhunter..."
                     {
                         echo "--- CHKROOTKIT ---"
@@ -149,19 +225,32 @@ pipeline {
         stage('Persistence & Account Audit') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing accounts, keys, cron, and systemd units..."
                     {
                         echo "=== UID 0 ACCOUNTS ==="
                         awk -F: '($3 == 0) {print $1}' /etc/passwd
 
                         echo "=== SYSTEM & USER CRONTABS ==="
-                        sudo tail -n +1 /var/spool/cron/crontabs/* 2>/dev/null || echo "No spool crontabs."
+                        if [ -d /var/spool/cron/crontabs ]; then
+                            sudo find /var/spool/cron/crontabs -maxdepth 1 -type f \
+                                -exec tail -n +1 {} + 2>/dev/null || echo "No spool crontabs."
+                        else
+                            echo "No spool crontabs."
+                        fi
 
                         echo "=== ALL AUTHORIZED KEYS ==="
-                        sudo find /root /home /var/lib -maxdepth 4 -name "authorized_keys" -exec ls -la {} + 2>/dev/null || echo "No authorized_keys found."
+                        sudo find /root /home /var/lib -maxdepth 4 -name "authorized_keys" \
+                            -exec ls -la {} + 2>/dev/null || echo "No authorized_keys found."
 
                         echo "=== SUSPICIOUS SYSTEMD UNITS ==="
-                        systemctl list-unit-files --state=enabled --no-pager | grep -iE 'local|custom|run|tmp' || echo "No suspicious units."
+                        if command -v systemctl >/dev/null 2>&1; then
+                            systemctl list-unit-files --state=enabled --no-pager 2>/dev/null \
+                                | grep -iE 'local|custom|run|tmp' || echo "No suspicious units."
+                        else
+                            echo "Skipped: systemctl command not found."
+                        fi
                     } > persistence-report.txt
                     cat persistence-report.txt
                 '''
@@ -176,19 +265,47 @@ pipeline {
         stage('Network Sockets & Pending Patches') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing open sockets and pending updates..."
                     {
                         echo "=== PUBLIC LISTENING PORTS (0.0.0.0 or [::]) ==="
-                        sudo ss -tulpn | grep -E '0[.]0[.]0[.]0|:::' || echo "No wildcard listening ports."
+                        if command -v ss >/dev/null 2>&1; then
+                            SS_OUT=$(sudo ss -tulpn 2>/dev/null || true)
+                            LISTENING=$(printf '%s\n' "$SS_OUT" \
+                                | awk '$5 ~ /0[.]0[.]0[.]0|\\[::\\]|:::/ {print}' || true)
+                            if [ -n "$LISTENING" ]; then
+                                printf '%s\n' "$LISTENING"
+                            else
+                                echo "No wildcard listening ports."
+                            fi
+                        else
+                            echo "Skipped: ss command not found."
+                        fi
 
                         echo "=== ESTABLISHED OUTBOUND CONNECTIONS ==="
-                        sudo ss -tpn state established || true
+                        if command -v ss >/dev/null 2>&1; then
+                            sudo ss -tpn state established || true
+                        else
+                            echo "Skipped: ss command not found."
+                        fi
 
                         echo "=== PENDING DEBIAN SECURITY PATCHES ==="
-                        sudo apt-get update -qq
-                        apt-get --just-print upgrade \
-                            | grep -iE 'security|esm(apps)?[:/]|ubuntu pro' \
-                            || echo "All security patches up to date."
+                        if command -v apt-get >/dev/null 2>&1; then
+                            if ! sudo apt-get update -qq; then
+                                echo "[!] apt-get update failed; pending security patch results may be stale"
+                            fi
+                            UPGRADES=$(apt-get --just-print upgrade 2>&1 || true)
+                            SECURITY_UPGRADES=$(printf '%s\n' "$UPGRADES" \
+                                | grep -iE 'security|esm(apps)?[:/]|ubuntu pro' || true)
+                            if [ -n "$SECURITY_UPGRADES" ]; then
+                                printf '%s\n' "$SECURITY_UPGRADES"
+                            else
+                                echo "All security patches up to date."
+                            fi
+                        else
+                            echo "Skipped: apt-get command not found."
+                        fi
                     } > network-updates-report.txt
                     cat network-updates-report.txt
                 '''
@@ -204,6 +321,8 @@ pipeline {
         stage('Web Server Log Analysis') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Scanning nginx, Apache, httpd and Caddy logs for attack patterns..."
 
                     WEB_LOG_FILES=$(
@@ -226,7 +345,7 @@ pipeline {
                         WEB_TMP=$(mktemp)
                         printf '%s\n' "$WEB_LOG_FILES" | while IFS= read -r file; do
                             [ -n "$file" ] || continue
-                            sudo tail -c 4194304 "$file" >> "$WEB_TMP" 2>/dev/null || true
+                            { sudo tail -c 4194304 "$file" || true; } >> "$WEB_TMP" 2>/dev/null
                         done
 
                         WEB_REQUESTS=$(grep -Eci '"(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|TRACE) ' "$WEB_TMP" || true)
@@ -313,6 +432,8 @@ pipeline {
         stage('Authentication Log Analysis') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Scanning auth.log/secure logs for brute force, break-ins and sudo denials..."
 
                     AUTH_LOG_FILES=$(
@@ -332,7 +453,7 @@ pipeline {
                         AUTH_TMP=$(mktemp)
                         printf '%s\n' "$AUTH_LOG_FILES" | while IFS= read -r file; do
                             [ -n "$file" ] || continue
-                            sudo tail -c 4194304 "$file" >> "$AUTH_TMP" 2>/dev/null || true
+                            { sudo tail -c 4194304 "$file" || true; } >> "$AUTH_TMP" 2>/dev/null
                         done
 
                         AUTH_LINES=$(wc -l < "$AUTH_TMP" | tr -d ' ')
@@ -429,6 +550,8 @@ pipeline {
         stage('Host Hardening') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing SSH, sysctl, firewall, sudoers, file modes and account hygiene..."
 
                     SSHD_DUMP=""
@@ -466,8 +589,9 @@ pipeline {
                             NF >= 2 {
                                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
                                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
-                                if ($1 != "" && $2 != "") print $1 "=" $2
-                            }'
+                                if ($1 != "" && $2 != "") values[$1] = $2
+                            }
+                            END { for (key in values) print key "=" values[key] }'
                     )
 
                     check_sysctl() {
@@ -681,6 +805,8 @@ pipeline {
         stage('AWS Host Audit') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Checking AWS metadata, credential exposure, agents and time sync..."
 
                     IMDS_ROOT="http://169.254.169.254/latest"
@@ -688,23 +814,41 @@ pipeline {
                         curl -sS -f --noproxy '*' --connect-timeout 1 --max-time 2 "$@"
                     }
 
-                    IMDS_INSTANCE_ID=$(imds_get "$IMDS_ROOT/meta-data/instance-id" 2>/dev/null || true)
-                    IMDS_TOKEN=$(imds_get -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$IMDS_ROOT/api/token" 2>/dev/null || true)
+                    IMDS_INSTANCE_ID=""
+                    IMDS_TOKEN=""
+                    if command -v curl >/dev/null 2>&1; then
+                        IMDS_INSTANCE_ID=$(imds_get "$IMDS_ROOT/meta-data/instance-id" 2>/dev/null || true)
+                        IMDS_TOKEN=$(imds_get -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$IMDS_ROOT/api/token" 2>/dev/null || true)
+                    fi
 
                     AWS_CRED_FILES=$(sudo find /root /home -maxdepth 3 -type f 2>/dev/null \
                         | grep -E '/[.]aws/(credentials|config)$' | head -n 64 || true)
                     AWS_ENV_FILES=$(sudo find /etc/profile.d -maxdepth 1 -type f -name '*.sh' 2>/dev/null | head -n 32 || true)
 
+                    AWS_FILE_LIST=$(mktemp)
+                    trap 'rm -f "$AWS_FILE_LIST"' 0
+                    for candidate in /etc/environment /etc/ecs/ecs.config /var/lib/cloud/instance/user-data.txt; do
+                        if [ -e "$candidate" ]; then
+                            printf '%s\n' "$candidate" >> "$AWS_FILE_LIST"
+                        fi
+                    done
+                    if [ -n "$AWS_CRED_FILES" ]; then
+                        printf '%s\n' "$AWS_CRED_FILES" >> "$AWS_FILE_LIST"
+                    fi
+                    if [ -n "$AWS_ENV_FILES" ]; then
+                        printf '%s\n' "$AWS_ENV_FILES" >> "$AWS_FILE_LIST"
+                    fi
+
                     AWS_EXPOSED=0
                     AWS_SCANNED=0
-                    for file in /etc/environment /etc/ecs/ecs.config /var/lib/cloud/instance/user-data.txt $AWS_CRED_FILES $AWS_ENV_FILES; do
+                    while IFS= read -r file; do
                         [ -n "$file" ] || continue
                         [ -e "$file" ] || continue
                         AWS_SCANNED=$((AWS_SCANNED + 1))
                         if sudo grep -Eqi 'aws_(access_key_id|secret_access_key|session_token)[[:space:]]*[=:]|(AKIA|ASIA)[0-9A-Z]{16}' "$file" 2>/dev/null; then
                             AWS_EXPOSED=$((AWS_EXPOSED + 1))
                         fi
-                    done
+                    done < "$AWS_FILE_LIST"
 
                     {
                         echo "=== OPERATING SYSTEM ==="
@@ -746,8 +890,9 @@ pipeline {
                                     for field in instanceId region availabilityZone instanceType imageId; do
                                         value=$(printf '%s' "$IMDS_DOC" | awk -v field="$field" '{
                                             n = split($0, parts, ",")
+                                            needle = "\\"" field "\\""
                                             for (i = 1; i <= n; i++) {
-                                                if (index(parts[i], field) > 0) {
+                                                if (index(parts[i], needle) > 0) {
                                                     v = parts[i]
                                                     sub(/^[^:]*:[[:space:]]*"/, "", v)
                                                     sub(/".*$/, "", v)
@@ -774,7 +919,7 @@ pipeline {
                         echo
                         echo "=== AWS CREDENTIAL EXPOSURE ==="
                         echo "scanned $AWS_SCANNED AWS-related file(s); $AWS_EXPOSED contained credential material"
-                        for file in /etc/environment /etc/ecs/ecs.config /var/lib/cloud/instance/user-data.txt $AWS_CRED_FILES $AWS_ENV_FILES; do
+                        while IFS= read -r file; do
                             [ -n "$file" ] || continue
                             [ -e "$file" ] || continue
                             if sudo grep -Eqi 'aws_(access_key_id|secret_access_key|session_token)[[:space:]]*[=:]|(AKIA|ASIA)[0-9A-Z]{16}' "$file" 2>/dev/null; then
@@ -783,10 +928,10 @@ pipeline {
                             if sudo grep -Eq -- '-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----' "$file" 2>/dev/null; then
                                 echo "[-] [HIGH] private key material is stored in $file"
                             fi
-                            if [ -n "$(find "$file" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+                            if [ -n "$(sudo find "$file" -maxdepth 0 -perm /077 2>/dev/null || true)" ]; then
                                 echo "[-] [MEDIUM] $file is readable by group/others; expected 0600"
                             fi
-                        done
+                        done < "$AWS_FILE_LIST"
                         if [ "$AWS_SCANNED" -eq 0 ]; then
                             echo "No AWS-related files were found to scan."
                             echo "[*] no static AWS credentials were found in the scanned locations"
@@ -845,21 +990,32 @@ pipeline {
         stage('CA Trust & eMudhra Audit') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing system trust store for compromised eMudhra/emSign CAs..."
                     {
-                        echo "=== CA TRUST & eMudhra COMPROMISE AUDIT ==="
+                        echo "=== CA TRUST & eMUDHRA COMPROMISE AUDIT ==="
 
-                        # 1. Check OS trust store configuration for eMudhra/emSign
-                        if grep -qiE 'emudhra|emsign' /etc/ca-certificates.conf 2>/dev/null; then
-                            echo "[-] [HIGH] eMudhra or emSign certificates are active in /etc/ca-certificates.conf:"
-                            grep -iE 'emudhra|emsign' /etc/ca-certificates.conf | sed 's/^/  /'
-                            echo "--> ACTION: Verify if these match the compromised CAs (e.g., emSign ECC Root CA - G3)."
+                        # 1. Check OS trust store configuration for active eMudhra/emSign entries.
+                        # Commented lines and lines prefixed with `!` (disabled) are ignored.
+                        if [ ! -r /etc/ca-certificates.conf ]; then
+                            echo "Skipped: /etc/ca-certificates.conf not found or unreadable."
                         else
-                            echo "[+] No eMudhra/emSign entries active in /etc/ca-certificates.conf."
+                            CA_ACTIVE=$(grep -vE '^[[:space:]]*(#|!)' /etc/ca-certificates.conf \
+                                | grep -iE 'emudhra|emsign' || true)
+                            if [ -n "$CA_ACTIVE" ]; then
+                                echo "[-] [HIGH] eMudhra or emSign certificates are active in /etc/ca-certificates.conf:"
+                                printf '%s\n' "$CA_ACTIVE" | sed 's/^/  /'
+                                echo "--> ACTION: Verify if these match the compromised CAs (e.g., emSign ECC Root CA - G3)."
+                            else
+                                echo "[+] No eMudhra/emSign entries active in /etc/ca-certificates.conf."
+                            fi
                         fi
 
                         # 2. Check the compiled bundle directly for references
-                        if grep -qiE 'emudhra|emsign' /etc/ssl/certs/ca-certificates.crt 2>/dev/null; then
+                        if [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then
+                            echo "Skipped: /etc/ssl/certs/ca-certificates.crt not found or unreadable."
+                        elif grep -qiE 'emudhra|emsign' /etc/ssl/certs/ca-certificates.crt 2>/dev/null; then
                             echo "[-] [HIGH] Found eMudhra/emSign string matches in /etc/ssl/certs/ca-certificates.crt!"
                             echo "--> ACTION: A manual distrust or package update is required."
                         else
@@ -867,14 +1023,21 @@ pipeline {
                         fi
 
                         # 3. Check for pending CA package updates
-                        sudo apt-get update -qq
-                        PENDING_CA=$(apt-get --just-print upgrade ca-certificates 2>/dev/null | grep '^Inst ca-certificates' || true)
-                        if [ -n "$PENDING_CA" ]; then
-                            echo "[-] [MEDIUM] Pending security update for 'ca-certificates' package detected:"
-                            echo "  $PENDING_CA"
-                            echo "--> ACTION: Upgrading this package usually pulls in upstream distrust lists."
+                        if command -v apt-get >/dev/null 2>&1; then
+                            if ! sudo apt-get update -qq; then
+                                echo "[!] apt-get update failed; pending ca-certificates results may be stale"
+                            fi
+                            PENDING_CA=$(apt-get --just-print upgrade ca-certificates 2>/dev/null \
+                                | grep '^Inst ca-certificates' || true)
+                            if [ -n "$PENDING_CA" ]; then
+                                echo "[-] [MEDIUM] Pending security update for 'ca-certificates' package detected:"
+                                echo "  $PENDING_CA"
+                                echo "--> ACTION: Upgrading this package usually pulls in upstream distrust lists."
+                            else
+                                echo "[+] ca-certificates OS package is fully up to date."
+                            fi
                         else
-                            echo "[+] ca-certificates OS package is fully up to date."
+                            echo "Skipped: apt-get command not found."
                         fi
                     } > ca-trust-report.txt
                     cat ca-trust-report.txt
@@ -889,6 +1052,8 @@ pipeline {
         stage('Process Forensics') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing running processes for fileless execution and anomalies..."
                     {
                         echo "=== PROCESSES RUNNING FROM DELETED FILES ==="
@@ -922,22 +1087,24 @@ pipeline {
         stage('Mount & MAC Audit') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Auditing temporary mounts and Mandatory Access Control (MAC)..."
                     {
                         echo "=== TEMPORARY DIRECTORY MOUNTS ==="
                         for mnt in /tmp /var/tmp /dev/shm; do
-                            # awk never returns exit code 1 for 'no match', making it immune to Jenkins set -e failures
-                            MOUNT_INFO=$(mount | awk -v m=" on $mnt " '$0 ~ m {print $0; exit}')
+                            # Parse /proc/self/mounts so the check is locale- and column-independent.
+                            MOUNT_INFO=$(awk -v m="$mnt" '$2 == m {print; exit}' /proc/self/mounts 2>/dev/null || true)
+                            MOUNT_OPTIONS=$(printf '%s\n' "$MOUNT_INFO" | awk '{print $4}')
 
                             if [ -z "$MOUNT_INFO" ]; then
                                 echo "[-] [LOW] $mnt is not mounted as a separate partition (harder to restrict)."
                             else
                                 echo "$mnt is mounted: $MOUNT_INFO"
                                 for flag in noexec nosuid nodev; do
-                                    # Native shell case-matching avoids invoking a subshell or grep exit codes
-                                    case "$MOUNT_INFO" in
-                                        *"$flag"*) echo "  [+] Has $flag" ;;
-                                        *)         echo "  [-] [MEDIUM] Missing $flag" ;;
+                                    case ",$MOUNT_OPTIONS," in
+                                        *",$flag,"*) echo "  [+] Has $flag" ;;
+                                        *)           echo "  [-] [MEDIUM] Missing $flag" ;;
                                     esac
                                 done
                             fi
@@ -977,11 +1144,13 @@ pipeline {
         stage('Broad Secret Discovery') {
             steps {
                 sh '''
+                    set -eu
+
                     echo "Scanning for exposed SSH keys, environment files, and Git credentials..."
                     {
                         echo "=== ORPHANED SSH PRIVATE KEYS ==="
                         # Search for private keys outside of secure .ssh directories
-                        ORPHANED_KEYS=$(sudo find /home /root /var/www /opt -type f \\( -name "*.pem" -o -name "*.key" -o -name "id_rsa" -o -name "id_ed25519" \\) ! -path "*/.ssh/*" 2>/dev/null || true)
+                        ORPHANED_KEYS=$(sudo find /home /root /var/www /opt -type f \\( -name "*.pem" -o -name "*.key" -o -name "id_rsa" -o -name "id_ed25519" \\) ! -path "*/.ssh/*" 2>/dev/null | head -n 100 || true)
                         if [ -n "$ORPHANED_KEYS" ]; then
                             echo "[-] [MEDIUM] Found private keys outside of standard .ssh directories:"
                             printf '%s\n' "$ORPHANED_KEYS" | sed 's/^/  /'
@@ -999,7 +1168,7 @@ pipeline {
                         fi
 
                         echo "=== STORED GIT CREDENTIALS ==="
-                        GIT_CREDS=$(sudo find /home /root -type f -name ".git-credentials" 2>/dev/null || true)
+                        GIT_CREDS=$(sudo find /home /root -type f -name ".git-credentials" 2>/dev/null | head -n 100 || true)
                         if [ -n "$GIT_CREDS" ]; then
                             echo "[-] [HIGH] Found plaintext Git credentials stored on disk:"
                             printf '%s\n' "$GIT_CREDS" | sed 's/^/  /'
@@ -1013,6 +1182,157 @@ pipeline {
             post {
                 always {
                     archiveArtifacts artifacts: 'secrets-report.txt', allowEmptyArchive: true
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                // SLACK_NOTIFY gates delivery; a webhook must be configured to send at all.
+                // The message lists the stage results and is only sent when the audit needs
+                // attention (a failed/missing stage, or a finding at/above NOTIFY_ON).
+                if (params.SLACK_NOTIFY && env.SLACK_WEBHOOK_URL) {
+                    withEnv(["AUDIT_BUILD_RESULT=${currentBuild.currentResult}"]) {
+                        sh '''
+                            # Best-effort Slack notification. This runs after the audit and must
+                            # never fail the build, so it deliberately avoids `set -e`/`set -u`
+                            # and always exits 0.
+
+                            webhook="${SLACK_WEBHOOK_URL:-}"
+                            if [ -z "$webhook" ]; then
+                                echo "[!] SLACK_WEBHOOK_URL is not set; skipping Slack notification"
+                                exit 0
+                            fi
+
+                            notify_on="${NOTIFY_ON:-high}"
+                            build_result="${AUDIT_BUILD_RESULT:-UNKNOWN}"
+                            host="$(uname -n 2>/dev/null || echo host)"
+                            host="$(printf '%s' "$host" | tr -cd 'A-Za-z0-9._-')"
+                            build_number="${BUILD_NUMBER:-?}"
+                            msg_file="slack-message.txt"
+                            payload_file="slack-payload.json"
+                            attention=0
+                            missing=0
+                            flagged=0
+
+                            severity_rank() {
+                                case "$1" in
+                                    info) echo 0 ;;
+                                    low) echo 1 ;;
+                                    medium) echo 2 ;;
+                                    high) echo 3 ;;
+                                    critical) echo 4 ;;
+                                    *) echo 0 ;;
+                                esac
+                            }
+
+                            threshold="$(severity_rank "$notify_on")"
+
+                            : > "$msg_file"
+                            {
+                                printf '[Security Audit] %s - Jenkins build #%s\n' "$host" "$build_number"
+                                printf 'Build result: %s\n' "$build_result"
+                                printf 'Notify threshold: %s\n' "$notify_on"
+                                printf 'Stage results:\n'
+                            } >> "$msg_file"
+
+                            for report in docker-audit-report.txt clamav-report.txt debsums-report.txt rootkit-report.txt persistence-report.txt network-updates-report.txt web-logs-report.txt auth-logs-report.txt hardening-report.txt aws-report.txt ca-trust-report.txt process-forensics-report.txt mount-mac-report.txt secrets-report.txt; do
+                                case "$report" in
+                                    docker-audit-report.txt) stage="Docker Security Audit" ;;
+                                    clamav-report.txt) stage="ClamAV Scan" ;;
+                                    debsums-report.txt) stage="Debsums Integrity" ;;
+                                    rootkit-report.txt) stage="Rootkit Audits" ;;
+                                    persistence-report.txt) stage="Persistence & Account Audit" ;;
+                                    network-updates-report.txt) stage="Network Sockets & Pending Patches" ;;
+                                    web-logs-report.txt) stage="Web Server Logs" ;;
+                                    auth-logs-report.txt) stage="Authentication Logs" ;;
+                                    hardening-report.txt) stage="Host Hardening" ;;
+                                    aws-report.txt) stage="AWS Host & Metadata" ;;
+                                    ca-trust-report.txt) stage="CA Trust & eMudhra Audit" ;;
+                                    process-forensics-report.txt) stage="Process Forensics" ;;
+                                    mount-mac-report.txt) stage="Mount & MAC Audit" ;;
+                                    secrets-report.txt) stage="Broad Secret Discovery" ;;
+                                    *) stage="$report" ;;
+                                esac
+
+                                if [ ! -f "$report" ]; then
+                                    printf '  - %s: MISSING (stage did not complete)\n' "$stage" >> "$msg_file"
+                                    missing=$((missing + 1))
+                                    attention=1
+                                    continue
+                                fi
+
+                                critical=$(grep -Fc '[-] [CRITICAL]' "$report" || true)
+                                high=$(grep -Fc '[-] [HIGH]' "$report" || true)
+                                medium=$(grep -Fc '[-] [MEDIUM]' "$report" || true)
+                                low=$(grep -Fc '[-] [LOW]' "$report" || true)
+                                total=$((critical + high + medium + low))
+
+                                if [ "$critical" -gt 0 ]; then
+                                    max="critical"
+                                elif [ "$high" -gt 0 ]; then
+                                    max="high"
+                                elif [ "$medium" -gt 0 ]; then
+                                    max="medium"
+                                elif [ "$low" -gt 0 ]; then
+                                    max="low"
+                                else
+                                    max="clean"
+                                fi
+
+                                max_rank=$(severity_rank "$max")
+                                if [ "$max_rank" -ge "$threshold" ]; then
+                                    attention=1
+                                    flagged=$((flagged + 1))
+                                fi
+
+                                if [ "$max" = "clean" ]; then
+                                    printf '  - %s: clean\n' "$stage" >> "$msg_file"
+                                else
+                                    printf '  - %s: %s, %s finding(s)\n' "$stage" "$max" "$total" >> "$msg_file"
+                                fi
+                            done
+
+                            if [ "$build_result" != "SUCCESS" ]; then
+                                attention=1
+                            fi
+
+                            if [ "$attention" -ne 1 ]; then
+                                echo "[+] Audit needs no attention; Slack notification skipped"
+                                rm -f "$msg_file" "$payload_file"
+                                exit 0
+                            fi
+
+                            {
+                                printf 'Attention: yes'
+                                if [ "$flagged" -gt 0 ]; then
+                                    printf ' (%s stage(s) reached %s or higher)' "$flagged" "$notify_on"
+                                fi
+                                if [ "$missing" -gt 0 ]; then
+                                    printf ' (%s report(s) missing)' "$missing"
+                                fi
+                                if [ "$build_result" != "SUCCESS" ]; then
+                                    printf ' (build result %s)' "$build_result"
+                                fi
+                                printf '\n'
+                            } >> "$msg_file"
+
+                            # Encode each line for JSON with an escaped newline. The message only
+                            # contains controlled text (stage names, counts, hostname), so no
+                            # other escaping is needed.
+                            text=$(awk 'BEGIN{ORS=""} {printf "%s\\\\n", $0}' "$msg_file")
+                            printf '{"text": "%s"}' "$text" > "$payload_file"
+                            if curl -sf -X POST -H 'Content-type: application/json' --data-binary @"$payload_file" "$webhook"; then
+                                echo "[+] Slack notification sent"
+                            else
+                                echo "[!] Slack notification failed (webhook error)" >&2
+                            fi
+                            rm -f "$msg_file" "$payload_file"
+                            exit 0
+                        '''
+                    }
                 }
             }
         }

@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_check_failure_is_noted() {
+    fn clock_check_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         write(&dir.path().join("os-release"), ubuntu_release());
         let runner = FakeRunner::new(&["curl", "timedatectl"])
@@ -425,7 +425,12 @@ mod tests {
             .respond(NTP, exit(1, "not supported"));
         let report = run_with(dir.path(), &runner, |_| {});
 
-        assert!(note(&report, "could not report clock synchronization state"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("could not report clock synchronization state"))
+        );
     }
 
     #[test]

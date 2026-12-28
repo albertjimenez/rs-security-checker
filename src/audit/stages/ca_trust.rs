@@ -66,10 +66,14 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &CaPaths) -> StageReport {
             timed_out = true;
             report.finding(Severity::Medium, "apt-get update timed out");
         } else if !update.success() {
-            report.note(format!(
-                "apt-get update failed: {}",
-                first_lines(&update.combined(), 1)
-            ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "apt-get update failed ({}): {}",
+                    update.exit_description(),
+                    first_lines(&update.combined(), 1)
+                ),
+            );
         }
 
         let upgrades =
@@ -83,6 +87,16 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &CaPaths) -> StageReport {
                 Severity::Medium,
                 "apt-get --just-print upgrade ca-certificates timed out",
             );
+        } else if !upgrades.success() {
+            report.push_block("", "Skipped: apt-get upgrade simulation failed.");
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "apt-get --just-print upgrade ca-certificates failed ({}): {}",
+                    upgrades.exit_description(),
+                    first_lines(&upgrades.combined(), 1)
+                ),
+            );
         } else {
             let pending = pending_ca_update(&upgrades.stdout);
             if pending.is_empty() {
@@ -94,12 +108,6 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &CaPaths) -> StageReport {
                     Severity::Medium,
                     "pending ca-certificates update; the package usually carries upstream distrust lists",
                 );
-            }
-            if !upgrades.success() {
-                report.note(format!(
-                    "apt-get --just-print upgrade ca-certificates failed: {}",
-                    first_lines(&upgrades.combined(), 1)
-                ));
             }
         }
     }
@@ -224,7 +232,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::audit::test_support::{FakeRunner, dry, ok, stage_context};
+    use crate::audit::test_support::{FakeRunner, dry, exit, ok, stage_context};
     use crate::config::test_config;
     use crate::report::StageStatus;
 
@@ -338,6 +346,39 @@ mod tests {
         let report = run_with(&runner, &config, &bundle);
         assert_eq!(report.status, StageStatus::Passed);
         assert!(report.output.contains("fully up to date"));
+    }
+
+    #[test]
+    fn apt_update_failure_is_reported_as_a_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_file(&dir, "ca-certificates.conf", "clean\n");
+        let bundle = write_file(&dir, "ca-certificates.crt", "clean\n");
+        let runner = FakeRunner::new(&["apt-get"])
+            .respond(UPDATE, exit(1, "Could not resolve archive.debian.org"))
+            .respond(UPGRADES, ok(""));
+        let report = run_with(&runner, &config, &bundle);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("apt-get update failed"))
+        );
+    }
+
+    #[test]
+    fn upgrades_failure_does_not_claim_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_file(&dir, "ca-certificates.conf", "clean\n");
+        let bundle = write_file(&dir, "ca-certificates.crt", "clean\n");
+        let runner = FakeRunner::new(&["apt-get"])
+            .respond(UPDATE, ok(""))
+            .respond(UPGRADES, exit(1, "dpkg locked"));
+        let report = run_with(&runner, &config, &bundle);
+        assert!(!report.output.contains("fully up to date"));
+        assert!(report.findings.iter().any(|f| {
+            f.message
+                .contains("apt-get --just-print upgrade ca-certificates failed")
+        }));
     }
 
     #[test]

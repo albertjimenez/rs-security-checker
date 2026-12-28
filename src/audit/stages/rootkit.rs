@@ -75,7 +75,8 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                 ),
             );
         } else {
-            let filtered = filter_chkrootkit(&output.combined());
+            let combined = output.combined();
+            let filtered = filter_chkrootkit(&combined);
             report.push_block(&filtered, "(no output)");
             if !filtered.is_empty() {
                 report.finding(
@@ -86,10 +87,22 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                     ),
                 );
             } else if !output.success() {
-                report.note(format!(
-                    "chkrootkit exited with {}; all output was filtered as known-benign",
-                    output.exit_description()
-                ));
+                if combined.trim().is_empty() {
+                    // A non-zero exit with no output at all means the scan itself failed;
+                    // never treat that as clean.
+                    report.finding(
+                        Severity::Medium,
+                        format!(
+                            "chkrootkit exited with {} but produced no output; the scan may have failed",
+                            output.exit_description()
+                        ),
+                    );
+                } else {
+                    report.note(format!(
+                        "chkrootkit exited with {}; all output was filtered as known-benign",
+                        output.exit_description()
+                    ));
+                }
             }
         }
     } else {
@@ -126,6 +139,16 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                 report.finding(
                     Severity::High,
                     format!("rkhunter reported warnings: {}", first_lines(&combined, 3)),
+                );
+            } else if !output.success() {
+                // rkhunter exits non-zero when it finds warnings, so a non-zero exit with no
+                // warning output means the scan itself failed; never treat that as clean.
+                report.finding(
+                    Severity::Medium,
+                    format!(
+                        "rkhunter exited with {} but reported no warnings; the scan may have failed",
+                        output.exit_description()
+                    ),
                 );
             }
         }
@@ -242,6 +265,19 @@ infected ports: 4000 45454
     }
 
     #[test]
+    fn chkrootkit_empty_output_on_failure_is_a_finding() {
+        let runner = FakeRunner::new(&["chkrootkit"]).respond(CHKROOTKIT, exit(2, ""));
+        let report = run(&runner);
+        assert_eq!(report.status, StageStatus::Warnings);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("the scan may have failed"))
+        );
+    }
+
+    #[test]
     fn chkrootkit_benign_output_on_failure_is_noted() {
         let runner = FakeRunner::new(&["chkrootkit"])
             .respond(CHKROOTKIT, exit(1, "/usr/lib/python3/foo: PACKET SNIFFER"));
@@ -296,6 +332,19 @@ infected ports: 4000 45454
                 .findings
                 .iter()
                 .any(|f| f.message.contains("rkhunter reported warnings"))
+        );
+    }
+
+    #[test]
+    fn rkhunter_empty_output_on_failure_is_a_finding() {
+        let runner = FakeRunner::new(&["rkhunter"]).respond(RKHUNTER, exit(1, ""));
+        let report = run(&runner);
+        assert_eq!(report.status, StageStatus::Warnings);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("the scan may have failed"))
         );
     }
 

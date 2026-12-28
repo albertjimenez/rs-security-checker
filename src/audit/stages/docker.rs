@@ -81,10 +81,19 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                 .sudo(true),
         );
         if !inspected.success() {
-            report.note(format!(
-                "could not inspect container {id}: {}",
-                first_lines(&inspected.combined(), 1)
-            ));
+            let detail = first_lines(&inspected.combined(), 1);
+            report.note(format!("could not inspect container {id}: {detail}"));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "could not inspect container {id} ({}); privileged/socket state is unknown",
+                    if detail.is_empty() {
+                        inspected.exit_description()
+                    } else {
+                        detail
+                    }
+                ),
+            );
             continue;
         }
 
@@ -107,15 +116,34 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                         .find_map(docker_socket_path)
                         .map(str::to_owned);
                 }
-                Err(error) => report.note(format!(
-                    "could not parse mount list for container {name}: {error}"
-                )),
+                Err(error) => {
+                    report.note(format!(
+                        "could not parse mount list for container {name}: {error}"
+                    ));
+                    report.finding(
+                        Severity::Medium,
+                        format!(
+                            "could not parse the mount list for container {name}; the Docker socket mount state is unknown"
+                        ),
+                    );
+                }
             }
         } else {
+            let detail = first_lines(&mounts.combined(), 1);
             report.note(format!(
-                "could not inspect mounts for container {name}: {}",
-                first_lines(&mounts.combined(), 1)
+                "could not inspect mounts for container {name}: {detail}"
             ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "could not inspect mounts for container {name} ({}); the Docker socket mount state is unknown",
+                    if detail.is_empty() {
+                        mounts.exit_description()
+                    } else {
+                        detail
+                    }
+                ),
+            );
         }
 
         if let Some(socket_path) = socket_path {
@@ -288,22 +316,22 @@ mod tests {
     }
 
     #[test]
-    fn inspect_failure_is_noted_and_skipped() {
+    fn inspect_failure_is_reported_as_a_finding() {
         let runner = FakeRunner::new(&["docker"])
             .respond("docker ps -q", ok("abc123\n"))
             .respond(&format!("{INSPECT} abc123"), exit(1, "no such container"));
         let report = run(&runner);
-        assert_eq!(report.status, StageStatus::Passed);
+        assert_eq!(report.status, StageStatus::Warnings);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("could not inspect container"))
+                .any(|f| f.message.contains("could not inspect container"))
         );
     }
 
     #[test]
-    fn mount_inspect_failure_is_noted() {
+    fn mount_inspect_failure_is_reported_as_a_finding() {
         let runner = FakeRunner::new(&["docker"])
             .respond("docker ps -q", ok("abc123\n"))
             .respond(&format!("{INSPECT} abc123"), ok("/web false\n"))
@@ -311,14 +339,14 @@ mod tests {
         let report = run(&runner);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("could not inspect mounts"))
+                .any(|f| f.message.contains("could not inspect mounts"))
         );
     }
 
     #[test]
-    fn malformed_mount_json_is_noted() {
+    fn malformed_mount_json_is_reported_as_a_finding() {
         let runner = FakeRunner::new(&["docker"])
             .respond("docker ps -q", ok("abc123\n"))
             .respond(&format!("{INSPECT} abc123"), ok("/web false\n"))
@@ -326,9 +354,9 @@ mod tests {
         let report = run(&runner);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("could not parse mount list"))
+                .any(|f| f.message.contains("could not parse the mount list"))
         );
     }
 }

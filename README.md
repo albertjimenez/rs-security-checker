@@ -341,18 +341,31 @@ The pipeline targets Ubuntu and Debian. The precheck stage uses `dpkg`, the netw
 `/etc/os-release` and reports a low-severity finding on other distributions instead of assuming
 Debian paths. Ubuntu ESM and ESM-Apps security updates are included in the pending-patch report.
 
-Jenkins agents should provide `cargo`/`rustc`, `curl`, and the audit packages (`clamav`,
-`clamav-freshclam`, `debsums`, `rkhunter`, `chkrootkit`, `iproute2`). The example pipeline checks
-the agent OS and toolchain first, warns when `curl` is missing, and can install missing audit
-packages when the `INSTALL_DEPS` parameter is enabled.
+Jenkins agents should run as root or have passwordless sudo, provide `cargo`/`rustc`, `curl`, and
+the audit packages (`clamav`, `clamav-freshclam`, `debsums`, `rkhunter`, `chkrootkit`, `iproute2`).
+Both pipelines check that the agent is Ubuntu or Debian, verify sudo access, warn when `curl` is
+missing, and install missing audit packages only when the `INSTALL_DEPS` boolean parameter is
+enabled (false by default). `Jenkinsfile.rust` also verifies the Rust toolchain and warns when the
+Laya checkpoint is missing while `LAYA_ENABLED=true`.
 
 ## Jenkins integration
 
 A ready-to-use pipeline is in
-[`jenkins-pipeline/Jenkinsfile.rust`](jenkins-pipeline/Jenkinsfile.rust). It checks that the agent
-is Ubuntu or Debian, verifies the Rust toolchain, optionally installs missing audit packages,
-builds the binary with `--all-features`, runs the audit, and archives the report directory. The
-original `Jenkinsfile` remains untouched for reference.
+[`jenkins-pipeline/Jenkinsfile.rust`](jenkins-pipeline/Jenkinsfile.rust). It checks the agent OS,
+sudo access and Rust toolchain, optionally installs missing audit packages, builds the binary with
+`cargo build --locked --release --all-features`, cleans and recreates `reports/`, runs the audit
+with `--fail-on high`, and archives `reports/**` even when the audit fails. Optional notifications
+(`SLACK_WEBHOOK_URL`, or `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`), Laya triage
+(`LAYA_ENABLED=true`, `LAYA_MODEL`) and a workspace `rs-security-checker.exceptions` allowlist are
+wired through the environment.
+
+The shell-based [`jenkins-pipeline/Jenkinsfile`](jenkins-pipeline/Jenkinsfile) is kept as a
+reference implementation with the same stages, artifact names and `INSTALL_DEPS` parameter; both
+implementations apply the same audit checks. It carries its own `SLACK_NOTIFY` boolean parameter
+(enabled by default): a post-build step reads the archived stage reports and sends the per-stage
+results to `SLACK_WEBHOOK_URL` only when the audit needs attention — a stage failed or its report
+is missing, or a finding reaches the `NOTIFY_ON` threshold (default `high`). The Rust pipeline
+delivers Slack and Telegram messages through the binary's `--notify` flag instead.
 
 ## Development
 

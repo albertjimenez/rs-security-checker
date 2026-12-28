@@ -110,10 +110,13 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &MountPaths) -> StageReport {
             }
         } else {
             report.push_block("", "AppArmor status is unavailable.");
-            report.note(format!(
-                "aa-status failed: {}",
-                first_lines(&status.combined(), 1)
-            ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "aa-status failed ({}); the MAC state is unknown",
+                    first_lines(&status.combined(), 1)
+                ),
+            );
         }
     } else if ctx.tool_exists("getenforce") {
         let status = ctx.run(Cmd::new("getenforce"));
@@ -131,10 +134,13 @@ fn run_with_paths(ctx: &StageContext<'_>, paths: &MountPaths) -> StageReport {
             }
         } else {
             report.push_block("", "SELinux status is unavailable.");
-            report.note(format!(
-                "getenforce failed: {}",
-                first_lines(&status.combined(), 1)
-            ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "getenforce failed ({}); the MAC state is unknown",
+                    first_lines(&status.combined(), 1)
+                ),
+            );
         }
     } else {
         report.push_block("", "[-] [LOW] No AppArmor or SELinux tooling detected.");
@@ -398,16 +404,30 @@ mod tests {
     }
 
     #[test]
-    fn apparmor_failure_is_noted() {
+    fn apparmor_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         let mounts = write_mounts(&dir, &hardened_mounts());
         let runner = FakeRunner::new(&["aa-status"]).respond(AA, exit(1, "not available"));
         let report = run_with(&runner, &mounts);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("aa-status failed"))
+                .any(|f| f.message.contains("aa-status failed"))
+        );
+    }
+
+    #[test]
+    fn selinux_failure_is_reported_as_a_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounts = write_mounts(&dir, &hardened_mounts());
+        let runner = FakeRunner::new(&["getenforce"]).respond(SELINUX, exit(1, "not available"));
+        let report = run_with(&runner, &mounts);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("getenforce failed"))
         );
     }
 

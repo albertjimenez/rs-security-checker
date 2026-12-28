@@ -77,8 +77,8 @@ def shell_blocks(source: str) -> list[str]:
 
 def syntax_command(shellcheck: str | None, path: str) -> list[str]:
     if shellcheck:
-        # Error severity only: the goal is parse failures, not style/lint advice.
-        return [shellcheck, "--shell=bash", "--severity=error", path]
+        # Warnings and errors catch real bugs (bad redirects, unquoted expansions) without style noise.
+        return [shellcheck, "--shell=bash", "--severity=warning", path]
     return ["bash", "-n", path]
 
 

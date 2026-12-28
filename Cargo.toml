@@ -18,19 +18,19 @@ notifications = ["dep:reqwest"]
 full = ["laya", "notifications"]
 
 [dependencies]
-clap = { version = "4.6.7", features = ["derive", "env"] }
-nix = { version = "0.31.3", features = ["signal", "process", "user", "hostname"] }
-regex = "1.13.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-thiserror = "2.0.21"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+nix = { version = "0.32.0", features = ["signal", "process", "user", "hostname"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
 time = { version = "0.3.55", features = ["formatting"] }
-libc = "0.2.191"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+libc = "0.2.192"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
 
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
-url = { version = "2.5.8", optional = true }
+url = { version = "2.5.9", optional = true }
 # Pure-Rust Laya inference (ModernBERT encoder + typed-decision head). The package is aliased so
 # the external crate does not collide with the local `laya` module.
 laya-inference = { package = "laya", version = "0.1.1", optional = true, default-features = false }

@@ -51,10 +51,14 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                 );
             }
             if !sockets.success() {
-                report.note(format!(
-                    "ss -tulpn failed: {}",
-                    first_lines(&sockets.combined(), 1)
-                ));
+                report.finding(
+                    Severity::Medium,
+                    format!(
+                        "ss -tulpn failed ({}): {}",
+                        sockets.exit_description(),
+                        first_lines(&sockets.combined(), 1)
+                    ),
+                );
             }
         }
     } else {
@@ -82,10 +86,14 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
         } else {
             report.push_block(&established.stdout, "(none)");
             if !established.success() {
-                report.note(format!(
-                    "ss established query failed: {}",
-                    first_lines(&established.combined(), 1)
-                ));
+                report.finding(
+                    Severity::Medium,
+                    format!(
+                        "ss established query failed ({}): {}",
+                        established.exit_description(),
+                        first_lines(&established.combined(), 1)
+                    ),
+                );
             }
         }
     } else {
@@ -99,10 +107,14 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
             timed_out = true;
             report.finding(Severity::Medium, "apt-get update timed out");
         } else if !update.success() {
-            report.note(format!(
-                "apt-get update failed: {}",
-                first_lines(&update.combined(), 1)
-            ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "apt-get update failed ({}): {}",
+                    update.exit_description(),
+                    first_lines(&update.combined(), 1)
+                ),
+            );
         }
         let update_output = update.combined();
         if !update_output.trim().is_empty() {
@@ -116,6 +128,16 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
         } else if upgrades.timed_out {
             timed_out = true;
             report.finding(Severity::Medium, "apt-get --just-print upgrade timed out");
+        } else if !upgrades.success() {
+            report.push_block("", "Skipped: apt-get upgrade simulation failed.");
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "apt-get --just-print upgrade failed ({}): {}",
+                    upgrades.exit_description(),
+                    first_lines(&upgrades.combined(), 1)
+                ),
+            );
         } else {
             let security = filter_security_updates(&upgrades.stdout);
             if security.is_empty() {
@@ -130,12 +152,6 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
                         first_lines(&security, 3)
                     ),
                 );
-            }
-            if !upgrades.success() {
-                report.note(format!(
-                    "apt-get --just-print upgrade failed: {}",
-                    first_lines(&upgrades.combined(), 1)
-                ));
             }
         }
     } else {
@@ -295,15 +311,15 @@ Inst curl [7.81.0] (7.81.1 Ubuntu:22.04/jammy-updates [amd64])
     }
 
     #[test]
-    fn socket_failure_is_noted() {
+    fn socket_failure_is_reported_as_a_finding() {
         let runner =
             FakeRunner::new(&["ss", "apt-get"]).respond(SOCKETS, exit(1, "permission denied"));
         let report = run(&runner);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("ss -tulpn failed"))
+                .any(|f| f.message.contains("ss -tulpn failed"))
         );
     }
 
@@ -321,15 +337,15 @@ Inst curl [7.81.0] (7.81.1 Ubuntu:22.04/jammy-updates [amd64])
     }
 
     #[test]
-    fn established_failure_is_noted() {
+    fn established_failure_is_reported_as_a_finding() {
         let runner = FakeRunner::new(&["ss", "apt-get"])
             .respond(ESTABLISHED, exit(1, "netlink unavailable"));
         let report = run(&runner);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("ss established query failed"))
+                .any(|f| f.message.contains("ss established query failed"))
         );
     }
 
@@ -347,15 +363,15 @@ Inst curl [7.81.0] (7.81.1 Ubuntu:22.04/jammy-updates [amd64])
     }
 
     #[test]
-    fn apt_update_failure_is_noted_and_output_is_kept() {
+    fn apt_update_failure_is_reported_and_output_is_kept() {
         let runner = FakeRunner::new(&["ss", "apt-get"])
             .respond(UPDATE, exit(1, "Could not resolve archive.debian.org"));
         let report = run(&runner);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("apt-get update failed"))
+                .any(|f| f.message.contains("apt-get update failed"))
         );
         assert!(report.output.contains("Could not resolve"));
     }
@@ -411,14 +427,14 @@ Inst curl [7.81.0] (7.81.1 Ubuntu:22.04/jammy-updates [amd64])
     }
 
     #[test]
-    fn upgrades_failure_is_noted() {
+    fn upgrades_failure_is_reported_without_claiming_up_to_date() {
         let runner = FakeRunner::new(&["ss", "apt-get"]).respond(UPGRADES, exit(1, "dpkg locked"));
         let report = run(&runner);
-        assert!(
-            report
-                .notes
-                .iter()
-                .any(|note| note.contains("apt-get --just-print upgrade failed"))
-        );
+        assert!(!report.output.contains("up to date"));
+        assert!(report.findings.iter().any(|finding| {
+            finding
+                .message
+                .contains("apt-get --just-print upgrade failed")
+        }));
     }
 }

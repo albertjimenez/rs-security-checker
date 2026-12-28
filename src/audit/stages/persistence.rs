@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::audit::{StageContext, first_lines};
 use crate::exec::Cmd;
 use crate::fsutil::read_limited;
-use crate::report::{Severity, StageId, StageReport};
+use crate::report::{Severity, StageId, StageReport, StageStatus};
 
 const CRONTAB_DIR: &str = "/var/spool/cron/crontabs";
 const PASSWD_FILE: &str = "/etc/passwd";
@@ -18,6 +18,7 @@ pub fn run(ctx: &StageContext<'_>) -> StageReport {
 
 fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path) -> StageReport {
     let mut report = StageReport::new(StageId::Persistence);
+    let mut timed_out = false;
 
     report.push_header("=== UID 0 ACCOUNTS ===");
     match read_limited(passwd_path, MAX_PASSWD_BYTES) {
@@ -70,19 +71,27 @@ fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path
             report.push_block(&crontabs.stdout, "No spool crontabs.");
             report.note("dry-run: crontab enumeration was not executed");
         } else if crontabs.timed_out {
+            timed_out = true;
             report.push_block(&crontabs.combined(), "(no output)");
-            report.finding(Severity::Medium, "crontab enumeration timed out");
+            report.finding(
+                Severity::Medium,
+                "crontab enumeration timed out; spool crontabs were not audited",
+            );
         } else if crontabs.success() && !crontabs.stdout.trim().is_empty() {
             report.push_block(&crontabs.stdout, "No spool crontabs.");
             report.finding(Severity::Info, "spool crontab entries are present");
-        } else {
+        } else if crontabs.success() {
             report.push_block("", "No spool crontabs.");
-            if !crontabs.success() {
-                report.note(format!(
-                    "could not enumerate spool crontabs: {}",
+        } else {
+            report.push_block("", "Skipped: spool crontab enumeration failed.");
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "could not enumerate spool crontabs ({}): {}",
+                    crontabs.exit_description(),
                     first_lines(&crontabs.combined(), 1)
-                ));
-            }
+                ),
+            );
         }
     } else {
         report.push_block("", "No spool crontabs.");
@@ -111,8 +120,12 @@ fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path
         report.push_block(&keys.stdout, "No authorized_keys found.");
         report.note("dry-run: authorized_keys enumeration was not executed");
     } else if keys.timed_out {
+        timed_out = true;
         report.push_block(&keys.combined(), "(no output)");
-        report.finding(Severity::Medium, "authorized_keys enumeration timed out");
+        report.finding(
+            Severity::Medium,
+            "authorized_keys enumeration timed out; stored keys were not audited",
+        );
     } else if keys.success() && !keys.stdout.trim().is_empty() {
         let count = keys.stdout.lines().filter(|l| !l.trim().is_empty()).count();
         report.push_block(&keys.stdout, "No authorized_keys found.");
@@ -120,14 +133,18 @@ fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path
             Severity::Low,
             format!("{count} authorized_keys file(s) found for review"),
         );
-    } else {
+    } else if keys.success() {
         report.push_block("", "No authorized_keys found.");
-        if !keys.success() {
-            report.note(format!(
-                "authorized_keys enumeration failed: {}",
+    } else {
+        report.push_block("", "Skipped: authorized_keys enumeration failed.");
+        report.finding(
+            Severity::Medium,
+            format!(
+                "authorized_keys enumeration failed ({}): {}",
+                keys.exit_description(),
                 first_lines(&keys.combined(), 1)
-            ));
-        }
+            ),
+        );
     }
 
     report.push_header("=== SUSPICIOUS SYSTEMD UNITS ===");
@@ -141,8 +158,12 @@ fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path
             report.push_block(&units.stdout, "(no output)");
             report.note("dry-run: systemctl was not executed");
         } else if units.timed_out {
+            timed_out = true;
             report.push_block(&units.combined(), "(no output)");
-            report.finding(Severity::Medium, "systemd unit enumeration timed out");
+            report.finding(
+                Severity::Medium,
+                "systemd unit enumeration timed out; enabled units were not audited",
+            );
         } else if units.success() {
             let suspicious = suspicious_units(&units.stdout);
             if suspicious.is_empty() {
@@ -159,17 +180,25 @@ fn run_with_paths(ctx: &StageContext<'_>, passwd_path: &Path, crontab_dir: &Path
             }
         } else {
             report.push_block("", "Skipped: systemctl could not list units.");
-            report.note(format!(
-                "systemctl failed: {}",
-                first_lines(&units.combined(), 1)
-            ));
+            report.finding(
+                Severity::Medium,
+                format!(
+                    "systemctl failed ({}): {}",
+                    units.exit_description(),
+                    first_lines(&units.combined(), 1)
+                ),
+            );
         }
     } else {
         report.push_block("", "Skipped: systemctl command not found.");
         report.note("`systemctl` was not found; unit audit skipped");
     }
 
-    report.finish(None);
+    if timed_out {
+        report.finish(Some(StageStatus::TimedOut));
+    } else {
+        report.finish(None);
+    }
     report
 }
 
@@ -208,7 +237,6 @@ mod tests {
     use super::*;
     use crate::audit::test_support::{FakeRunner, dry, exit, ok, stage_context, timed_out};
     use crate::config::{Config, test_config};
-    use crate::report::StageStatus;
     use crate::ui::{ColorMode, Ui};
 
     const KEYS: &str =
@@ -376,6 +404,7 @@ mod tests {
         std::fs::create_dir_all(&crontabs).unwrap();
         let runner = FakeRunner::new(&[]).respond(&crontab_command(&crontabs), timed_out());
         let report = run_with(&runner, &test_config(), &passwd, &crontabs);
+        assert_eq!(report.status, StageStatus::TimedOut);
         assert!(
             report
                 .findings
@@ -385,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn crontab_failure_is_noted() {
+    fn crontab_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         let passwd = write_passwd(&dir, &root_passwd());
         let crontabs = dir.path().join("crontabs");
@@ -395,9 +424,9 @@ mod tests {
         let report = run_with(&runner, &test_config(), &passwd, &crontabs);
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("could not enumerate spool crontabs"))
+                .any(|f| f.message.contains("could not enumerate spool crontabs"))
         );
     }
 
@@ -439,6 +468,7 @@ mod tests {
         let passwd = write_passwd(&dir, &root_passwd());
         let runner = FakeRunner::new(&[]).respond(KEYS, timed_out());
         let report = run_with(&runner, &test_config(), &passwd, &dir.path().join("none"));
+        assert_eq!(report.status, StageStatus::TimedOut);
         assert!(
             report
                 .findings
@@ -448,16 +478,16 @@ mod tests {
     }
 
     #[test]
-    fn authorized_keys_failure_is_noted() {
+    fn authorized_keys_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         let passwd = write_passwd(&dir, &root_passwd());
         let runner = FakeRunner::new(&[]).respond(KEYS, exit(1, "permission denied"));
         let report = run_with(&runner, &test_config(), &passwd, &dir.path().join("none"));
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("authorized_keys enumeration failed"))
+                .any(|f| f.message.contains("authorized_keys enumeration failed"))
         );
     }
 
@@ -494,6 +524,7 @@ mod tests {
         let passwd = write_passwd(&dir, &root_passwd());
         let runner = FakeRunner::new(&["systemctl"]).respond(SYSTEMCTL, timed_out());
         let report = run_with(&runner, &test_config(), &passwd, &dir.path().join("none"));
+        assert_eq!(report.status, StageStatus::TimedOut);
         assert!(
             report
                 .findings
@@ -532,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn systemctl_failure_is_noted() {
+    fn systemctl_failure_is_reported_as_a_finding() {
         let dir = tempfile::tempdir().unwrap();
         let passwd = write_passwd(&dir, &root_passwd());
         let runner =
@@ -540,9 +571,9 @@ mod tests {
         let report = run_with(&runner, &test_config(), &passwd, &dir.path().join("none"));
         assert!(
             report
-                .notes
+                .findings
                 .iter()
-                .any(|note| note.contains("systemctl failed"))
+                .any(|f| f.message.contains("systemctl failed"))
         );
     }
 }
